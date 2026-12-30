@@ -843,4 +843,54 @@ describe('VectorTileSource', () => {
         await source.loadTile(tile);
         expect(tile.etag).toBe('test');
     });
+
+    test('asks the worker to refresh raw tile bytes when the tile is expired', async () => {
+        const source = createSource({
+            tiles: ['http://example.com/{z}/{x}/{y}.pbf']
+        });
+        const sendAsync = vi.fn().mockResolvedValue({});
+        source.dispatcher = getWrapDispatcher()({sendAsync});
+        await waitForMetadataEvent(source);
+
+        await source.loadTile({
+            tileID: new OverscaledTileID(10, 0, 10, 5, 5),
+            state: 'expired',
+            loadVectorData() {},
+            setExpiryData() {}
+        } as any as Tile);
+
+        const params: WorkerTileParameters = sendAsync.mock.lastCall[0].data;
+        expect(params.forceRawTileRefresh).toBe(true);
+    });
+
+    test('increments the raw tile cache generation when the source URL changes', async () => {
+        server.respondWith('http://localhost:2900/source2.json', JSON.stringify({
+            tiles: ['http://example.com/{z}/{x}/{y}.mvt']
+        }));
+        const source = createSource({
+            tiles: ['http://example.com/{z}/{x}/{y}.pbf']
+        });
+        const sendAsync = vi.fn().mockResolvedValue({});
+        source.dispatcher = getWrapDispatcher()({sendAsync});
+        await waitForMetadataEvent(source);
+        await source.loadTile({
+            tileID: new OverscaledTileID(10, 0, 10, 5, 5),
+            loadVectorData() {},
+            setExpiryData() {}
+        } as any as Tile);
+        const generationBefore = (sendAsync.mock.lastCall[0].data as WorkerTileParameters).rawTileCacheGeneration;
+
+        source.setUrl('http://localhost:2900/source2.json');
+        await sleep(0);
+        server.respond();
+        await waitForMetadataEvent(source);
+        await source.loadTile({
+            tileID: new OverscaledTileID(10, 0, 10, 5, 5),
+            loadVectorData() {},
+            setExpiryData() {}
+        } as any as Tile);
+
+        const generationAfter = (sendAsync.mock.lastCall[0].data as WorkerTileParameters).rawTileCacheGeneration;
+        expect(generationAfter).toBe(generationBefore + 1);
+    });
 });

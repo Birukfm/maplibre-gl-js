@@ -9,6 +9,7 @@ import {ensureError} from '../util/util.ts';
 import {RequestPerformance} from '../util/request_performance.ts';
 import {VectorTileOverzoomed, sliceVectorTileLayer} from './vector_tile_overzoomed.ts';
 import {MLTVectorTile} from './vector_tile_mlt.ts';
+import {RawTileCache} from './raw_tile_cache.ts';
 
 import type {
     WorkerSource,
@@ -18,6 +19,8 @@ import type {
 } from '../source/worker_source.ts';
 import type {IActor} from '../util/actor.ts';
 import type {StyleLayerIndex} from '../style/style_layer_index.ts';
+import type {RemoveSourceParams} from '../util/actor_messages.ts';
+import type {RawTileResponse} from './raw_tile_cache.ts';
 
 export type LoadVectorTileResult = {
     vectorTile: VectorTileLike;
@@ -34,6 +37,8 @@ export class VectorTileWorkerSource implements WorkerSource {
     availableImages: string[];
     tileState: WorkerTileState;
     overzoomedTileResultCache: BoundedLRUCache<string, LoadVectorTileResult>;
+    rawTileCache: RawTileCache;
+    rawTileCacheGeneration: number;
 
     constructor(actor: IActor, layerIndex: StyleLayerIndex, availableImages: string[]) {
         this.actor = actor;
@@ -41,6 +46,8 @@ export class VectorTileWorkerSource implements WorkerSource {
         this.availableImages = availableImages;
         this.tileState = new WorkerTileState();
         this.overzoomedTileResultCache = new BoundedLRUCache<string, LoadVectorTileResult>(1000);
+        this.rawTileCache = new RawTileCache();
+        this.rawTileCacheGeneration = 0;
     }
 
     /**
@@ -78,6 +85,7 @@ export class VectorTileWorkerSource implements WorkerSource {
             params.request = overzoomParameters.overzoomRequest;
         }
 
+        this._syncRawTileCache(params);
         const timing = this._startRequestTiming(params);
         const workerTile = new WorkerTile(params);
 
@@ -85,8 +93,7 @@ export class VectorTileWorkerSource implements WorkerSource {
         const abortController = new AbortController();
         workerTile.abort = abortController;
         try {
-            // Download the tile data from the network.
-            const tileResponse = await getArrayBuffer(params.request, abortController);
+            const tileResponse = await this._loadRawTile(params, abortController);
 
             const loadedTile = this.tileState.getLoaded(uid);
             // Tile data hasn't changed (etag support) - return an unmodified result
@@ -150,6 +157,32 @@ export class VectorTileWorkerSource implements WorkerSource {
         }
 
         return result;
+    }
+
+    /**
+     * Drops cached raw tiles when the source URL or tile template has changed.
+     */
+    _syncRawTileCache(params: WorkerTileParameters): void {
+        const generation = params.rawTileCacheGeneration ?? 0;
+        if (generation === this.rawTileCacheGeneration) return;
+        this.rawTileCacheGeneration = generation;
+        this.rawTileCache.clear();
+        this.overzoomedTileResultCache.clear();
+    }
+
+    /**
+     * Loads raw tile bytes, reusing a fresh cached copy when the same source tile was fetched before.
+     * Reloads that carry an ETag or `forceRawTileRefresh` always go to the network.
+     */
+    async _loadRawTile(params: WorkerTileParameters, abortController: AbortController): Promise<RawTileResponse> {
+        const forceRefresh = Boolean(params.forceRawTileRefresh || params.etag);
+        if (forceRefresh) this.overzoomedTileResultCache.clear();
+        return this.rawTileCache.load(
+            params.request.url,
+            abortController,
+            sharedAbort => getArrayBuffer(params.request, sharedAbort),
+            forceRefresh
+        );
     }
 
     _getExpiryData({expires, cacheControl, etag}: ExpiryData): ExpiryData {
@@ -238,5 +271,14 @@ export class VectorTileWorkerSource implements WorkerSource {
      */
     async removeTile(params: TileParameters): Promise<void> {
         this.tileState.removeLoaded(params.uid);
+    }
+
+    /**
+     * Implements {@link WorkerSource.removeSource}.
+     */
+    async removeSource(_params: RemoveSourceParams): Promise<void> {
+        this.rawTileCache.clear();
+        this.overzoomedTileResultCache.clear();
+        this.tileState.clearLoaded();
     }
 }

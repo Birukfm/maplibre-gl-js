@@ -52,6 +52,7 @@ describe('vector tile worker source', () => {
         server.restore();
         vi.clearAllMocks();
         vi.restoreAllMocks();
+        vi.useRealTimers();
     });
     test('VectorTileWorkerSource.abortTile aborts pending request', async () => {
         const source = new VectorTileWorkerSource(actor, new StyleLayerIndex(), []);
@@ -489,5 +490,178 @@ describe('vector tile worker source', () => {
 
         expect(res).toBeDefined();
         expect(res.etagUnmodified).toBeUndefined();
+    });
+
+    test('VectorTileWorkerSource.loadTile reuses raw bytes when overzooming the same source tile', async () => {
+        const rawTileData = readTileFixture('mbsv5-6-18-23.vector.pbf');
+        server.respondWith(request => {
+            request.respond(200, {'Content-Type': 'application/pbf'}, rawTileData as any);
+        });
+        server.autoRespond = true;
+        const source = new VectorTileWorkerSource(actor, new StyleLayerIndex([]), []);
+        const overzoomRequest = {url: 'http://localhost:2900/6/18/23.pbf'};
+
+        await source.loadTile({
+            source: 'source',
+            uid: 0,
+            tileID: new OverscaledTileID(6, 0, 6, 18, 23),
+            request: overzoomRequest,
+            subdivisionGranularity: SubdivisionGranularitySetting.noSubdivision,
+        } as WorkerTileParameters);
+        await source.loadTile({
+            source: 'source',
+            uid: 1,
+            tileID: new OverscaledTileID(7, 0, 7, 36, 46),
+            request: {url: 'http://localhost:2900/7/36/46.pbf'},
+            subdivisionGranularity: SubdivisionGranularitySetting.noSubdivision,
+            overzoomParameters: {
+                maxZoomTileID: new CanonicalTileID(6, 18, 23),
+                overzoomRequest
+            }
+        } as WorkerTileParameters);
+
+        expect(server.requests).toHaveLength(1);
+    });
+
+    test('VectorTileWorkerSource.loadTile shares one request across concurrent overzoom loads of the same source tile', async () => {
+        const rawTileData = readTileFixture('mbsv5-6-18-23.vector.pbf');
+        server.respondWith(request => {
+            request.respond(200, {'Content-Type': 'application/pbf'}, rawTileData as any);
+        });
+        const source = new VectorTileWorkerSource(actor, new StyleLayerIndex([]), []);
+        const overzoomRequest = {url: 'http://localhost:2900/6/18/23.pbf'};
+        const first = source.loadTile({
+            source: 'source',
+            uid: 1,
+            tileID: new OverscaledTileID(7, 0, 7, 36, 46),
+            request: {url: 'http://localhost:2900/7/36/46.pbf'},
+            subdivisionGranularity: SubdivisionGranularitySetting.noSubdivision,
+            overzoomParameters: {
+                maxZoomTileID: new CanonicalTileID(6, 18, 23),
+                overzoomRequest
+            }
+        } as WorkerTileParameters);
+        const second = source.loadTile({
+            source: 'source',
+            uid: 2,
+            tileID: new OverscaledTileID(7, 0, 7, 37, 46),
+            request: {url: 'http://localhost:2900/7/37/46.pbf'},
+            subdivisionGranularity: SubdivisionGranularitySetting.noSubdivision,
+            overzoomParameters: {
+                maxZoomTileID: new CanonicalTileID(6, 18, 23),
+                overzoomRequest
+            }
+        } as WorkerTileParameters);
+
+        await sleep(0);
+        expect(server.requests).toHaveLength(1);
+        server.respond();
+        await Promise.all([first, second]);
+        expect(server.requests).toHaveLength(1);
+    });
+
+    test('VectorTileWorkerSource.loadTile refetches a cached source tile after Cache-Control expires', async () => {
+        const rawTileData = readTileFixture('mbsv5-6-18-23.vector.pbf');
+        server.respondWith(request => {
+            request.respond(200, {'Content-Type': 'application/pbf', 'Cache-Control': 'max-age=1'}, rawTileData as any);
+        });
+        server.autoRespond = true;
+        const source = new VectorTileWorkerSource(actor, new StyleLayerIndex([]), []);
+        const params = {
+            source: 'source',
+            uid: 0,
+            tileID: new OverscaledTileID(6, 0, 6, 18, 23),
+            request: {url: 'http://localhost:2900/6/18/23.pbf'},
+            subdivisionGranularity: SubdivisionGranularitySetting.noSubdivision,
+        } as WorkerTileParameters;
+
+        await source.loadTile(params);
+        await sleep(1100);
+        await source.loadTile({...params, uid: 1});
+
+        expect(server.requests).toHaveLength(2);
+    });
+
+    test('VectorTileWorkerSource.loadTile refetches when forceRawTileRefresh is set', async () => {
+        const rawTileData = readTileFixture('mbsv5-6-18-23.vector.pbf');
+        server.respondWith(request => {
+            request.respond(200, {'Content-Type': 'application/pbf', 'Cache-Control': 'max-age=3600'}, rawTileData as any);
+        });
+        server.autoRespond = true;
+        const source = new VectorTileWorkerSource(actor, new StyleLayerIndex([]), []);
+        const params = {
+            source: 'source',
+            uid: 0,
+            tileID: new OverscaledTileID(6, 0, 6, 18, 23),
+            request: {url: 'http://localhost:2900/6/18/23.pbf'},
+            subdivisionGranularity: SubdivisionGranularitySetting.noSubdivision,
+        } as WorkerTileParameters;
+
+        await source.loadTile(params);
+        await source.loadTile({...params, uid: 1, forceRawTileRefresh: true});
+
+        expect(server.requests).toHaveLength(2);
+    });
+
+    test('VectorTileWorkerSource.loadTile drops cached bytes when the source cache generation changes', async () => {
+        const rawTileData = readTileFixture('mbsv5-6-18-23.vector.pbf');
+        server.respondWith(request => {
+            request.respond(200, {'Content-Type': 'application/pbf'}, rawTileData as any);
+        });
+        server.autoRespond = true;
+        const source = new VectorTileWorkerSource(actor, new StyleLayerIndex([]), []);
+        const params = {
+            source: 'source',
+            uid: 0,
+            tileID: new OverscaledTileID(6, 0, 6, 18, 23),
+            request: {url: 'http://localhost:2900/6/18/23.pbf'},
+            subdivisionGranularity: SubdivisionGranularitySetting.noSubdivision,
+            rawTileCacheGeneration: 0
+        } as WorkerTileParameters;
+
+        await source.loadTile(params);
+        await source.loadTile({...params, uid: 1, rawTileCacheGeneration: 1});
+
+        expect(server.requests).toHaveLength(2);
+    });
+
+    test('VectorTileWorkerSource.abortTile of one overzoom load still lets a concurrent load of the same source tile finish', async () => {
+        const rawTileData = readTileFixture('mbsv5-6-18-23.vector.pbf');
+        server.respondWith(request => {
+            request.respond(200, {'Content-Type': 'application/pbf'}, rawTileData as any);
+        });
+        const source = new VectorTileWorkerSource(actor, new StyleLayerIndex([]), []);
+        const overzoomRequest = {url: 'http://localhost:2900/6/18/23.pbf'};
+        const first = source.loadTile({
+            source: 'source',
+            uid: 1,
+            tileID: new OverscaledTileID(7, 0, 7, 36, 46),
+            request: {url: 'http://localhost:2900/7/36/46.pbf'},
+            subdivisionGranularity: SubdivisionGranularitySetting.noSubdivision,
+            overzoomParameters: {
+                maxZoomTileID: new CanonicalTileID(6, 18, 23),
+                overzoomRequest
+            }
+        } as WorkerTileParameters);
+        const second = source.loadTile({
+            source: 'source',
+            uid: 2,
+            tileID: new OverscaledTileID(7, 0, 7, 37, 46),
+            request: {url: 'http://localhost:2900/7/37/46.pbf'},
+            subdivisionGranularity: SubdivisionGranularitySetting.noSubdivision,
+            overzoomParameters: {
+                maxZoomTileID: new CanonicalTileID(6, 18, 23),
+                overzoomRequest
+            }
+        } as WorkerTileParameters);
+
+        await sleep(0);
+        expect(server.requests).toHaveLength(1);
+        await source.abortTile({source: 'source', uid: 1} as TileParameters);
+        server.respond();
+
+        await expect(first).rejects.toThrow(expect.objectContaining({name: ABORT_ERROR}));
+        await expect(second).resolves.toBeTruthy();
+        expect(server.requests).toHaveLength(1);
     });
 });

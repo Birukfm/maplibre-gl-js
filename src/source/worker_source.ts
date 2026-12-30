@@ -50,6 +50,16 @@ export type WorkerTileParameters = TileParameters & {
      */
     overzoomParameters?: OverzoomParameters;
     etag?: string;
+    /**
+     * When `true`, skip the raw-tile cache and fetch the source tile again.
+     * Used when a tile is reloaded because it expired or `refreshTiles` asked for a new copy.
+     */
+    forceRawTileRefresh?: boolean;
+    /**
+     * Incremented when the source URL or tile template changes, so workers drop cached bytes
+     * that belong to the previous source.
+     */
+    rawTileCacheGeneration?: number;
 };
 
 /**

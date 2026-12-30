@@ -97,6 +97,7 @@ export class VectorTileSource extends Evented<SourceEventType> implements Source
     isTileClipped: boolean;
     _tileJSONRequest: AbortController;
     _loaded: boolean;
+    _rawTileCacheGeneration: number;
 
     constructor(id: string, options: VectorTileSourceOptions, dispatcher: Dispatcher, eventedParent: Evented) {
         super();
@@ -112,6 +113,7 @@ export class VectorTileSource extends Evented<SourceEventType> implements Source
         this.reparseOverscaled = true;
         this.isTileClipped = true;
         this._loaded = false;
+        this._rawTileCacheGeneration = 0;
 
         this.url = options.url;
         this.scheme = options.scheme ?? this.scheme;
@@ -195,6 +197,7 @@ export class VectorTileSource extends Evented<SourceEventType> implements Source
 
         callback();
 
+        this._rawTileCacheGeneration++;
         this.load(true);
     }
 
@@ -253,7 +256,9 @@ export class VectorTileSource extends Evented<SourceEventType> implements Source
             subdivisionGranularity: this.map.style.projection.subdivisionGranularity,
             encoding: this.encoding,
             overzoomParameters: await this._getOverzoomParameters(tile),
-            etag: tile.etag
+            etag: tile.etag,
+            forceRawTileRefresh: tile.state === 'expired',
+            rawTileCacheGeneration: this._rawTileCacheGeneration
         };
         this._setAcceptHeader(params.request);
         params.request.collectResourceTiming = this._collectResourceTiming;
@@ -263,7 +268,7 @@ export class VectorTileSource extends Evented<SourceEventType> implements Source
         }
         let messageType: MessageType.loadTile | MessageType.reloadTile = MessageType.reloadTile;
         if (!tile.actor || tile.state === 'expired') {
-            tile.actor = this.dispatcher.getReadyActor();
+            tile.actor = this._getActorForTileRequest(params);
             messageType = MessageType.loadTile;
         } else if (tile.state === 'loading') {
             return new Promise<void>((resolve, reject) => {
@@ -357,6 +362,26 @@ export class VectorTileSource extends Evented<SourceEventType> implements Source
             maxZoomTileID,
             overzoomRequest: await this._getTileRequest(maxZoomTileID)
         };
+    }
+
+    /**
+     * Sends every load of the same source-tile URL to the same worker so that worker's raw-tile
+     * cache can satisfy later overzoom levels. Falls back to round-robin when the dispatcher has
+     * no actor list, which is how unit tests stub the worker.
+     */
+    private _getActorForTileRequest(params: WorkerTileParameters): ReturnType<Dispatcher['getReadyActor']> {
+        const actors = this.dispatcher.actors;
+        if (!actors?.length) return this.dispatcher.getReadyActor();
+        const requestUrl = params.overzoomParameters?.overzoomRequest.url ?? params.request.url;
+        return actors[this._hashRequestUrl(requestUrl) % actors.length];
+    }
+
+    private _hashRequestUrl(url: string): number {
+        let hash = 0;
+        for (let i = 0; i < url.length; i++) {
+            hash = ((hash << 5) - hash + url.charCodeAt(i)) | 0;
+        }
+        return Math.abs(hash);
     }
 
     private async _getTileRequest(tileID: CanonicalTileID): Promise<RequestParameters> {
